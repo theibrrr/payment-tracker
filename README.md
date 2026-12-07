@@ -20,6 +20,24 @@ Everything ships in one HACS package: the integration (shared storage, sensors) 
 - **Shared by everyone** in your Home Assistant, no admin rights needed to use it.
 - **Sensors** `sensor.payments_today` and `sensor.payments_tomorrow` for notifications and automations.
 
+## Screenshots
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/theibrrr/payment-tracker/main/docs/screenshots/overview-light.png" alt="Calendar and timeline, light theme" width="380">
+  <img src="https://raw.githubusercontent.com/theibrrr/payment-tracker/main/docs/screenshots/overview-dark.png" alt="Calendar and timeline, dark theme" width="380">
+</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/theibrrr/payment-tracker/main/docs/screenshots/day-details.png" alt="Day details" width="380">
+  <img src="https://raw.githubusercontent.com/theibrrr/payment-tracker/main/docs/screenshots/add-installments.png" alt="Adding a payment with installments" width="380">
+</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/theibrrr/payment-tracker/main/docs/screenshots/search.png" alt="Timeline search" width="560">
+</p>
+
+<sub>Screenshots use demo data.</sub>
+
 ## Installation
 
 ### With HACS (recommended)
