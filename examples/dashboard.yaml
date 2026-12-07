@@ -1,0 +1,14 @@
+# Paste into: Dashboard -> Edit -> three dots -> Raw configuration editor
+# (or add just the card with Add card -> "Payment Tracker").
+title: Payments
+views:
+  - title: Calendar
+    path: calendar
+    icon: mdi:calendar-clock
+    panel: true
+    cards:
+      - type: custom:payment-tracker-card
+        title: Payment Calendar
+        # The currency is taken from the integration (chosen when you add it).
+        # Only set this to override it for this card:
+        # currency: EUR

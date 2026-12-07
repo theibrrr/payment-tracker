@@ -1,0 +1,27 @@
+# Settings -> Automations -> Create automation -> three dots -> Edit in YAML
+# Replace notify.mobile_app_YOUR_PHONE with your phone's notify service
+# (Developer tools -> Actions -> search "notify.mobile_app") and
+# /dashboard-payments/calendar with the path of your dashboard.
+alias: Payment reminder (evening before)
+description: Notifies about payments due tomorrow, one line per payment
+trigger:
+  - platform: time
+    at: "20:00:00"
+condition:
+  - condition: numeric_state
+    entity_id: sensor.payments_tomorrow
+    above: 0
+action:
+  - service: notify.mobile_app_YOUR_PHONE
+    continue_on_error: true
+    data:
+      title: "{{ state_attr('sensor.payments_tomorrow', 'title') }}"
+      message: |-
+        {% for i in state_attr('sensor.payments_tomorrow', 'items') -%}
+        • {{ i.tag }} · {{ i.amount | int if i.amount == i.amount | int else '%.2f' | format(i.amount) }} · {{ i.name }}
+        {% endfor %}
+      data:
+        url: /dashboard-payments/calendar
+        clickAction: /dashboard-payments/calendar
+  # Second phone: duplicate the block above with another notify service.
+mode: single

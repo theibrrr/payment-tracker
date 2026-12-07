@@ -1,0 +1,13 @@
+{
+  "domain": "payment_tracker",
+  "name": "Payment Tracker",
+  "codeowners": ["@theibrrr"],
+  "config_flow": true,
+  "dependencies": ["frontend", "http", "websocket_api"],
+  "documentation": "https://github.com/theibrrr/payment-tracker",
+  "integration_type": "service",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/theibrrr/payment-tracker/issues",
+  "requirements": [],
+  "version": "1.0.0"
+}
