@@ -10,17 +10,8 @@
  *   locale: en-GB               # optional
  */
 
-const PTC_DEFAULT_TAGS = [
-  { id: "paypal", name: "PayPal", color: "#0070ba" },
-  { id: "debit", name: "Debit", color: "#e67e22" },
-  { id: "cash", name: "Cash", color: "#2ecc71" },
-];
-// Migrate default tag names saved by earlier versions.
-const PTC_RENAME = { kredi: ["Kredi Kartı", "Credit Card"], nakit: ["Nakit", "Cash"] };
-
 const ptcPad = (n) => String(n).padStart(2, "0");
 const ptcDateStr = (y, m, d) => `${y}-${ptcPad(m)}-${ptcPad(d)}`;
-const ptcUid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 const ptcEsc = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const ptcSafeColor = (c) => (/^#[0-9a-f]{6}$/i.test(c) ? c : "#888888");
@@ -54,6 +45,46 @@ function ptcNormUrl(raw) {
   } catch (e) { return null; }
 }
 const ptcHost = (u) => { try { return new URL(u).hostname.replace(/^www\./, ""); } catch (e) { return u; } };
+
+// Link as HTML. The URL is re-checked here, where it is rendered, so only http(s) ever becomes an href.
+function ptcLinkHtml(raw) {
+  const u = ptcNormUrl(raw);
+  return u ? `<a class="lnk" href="${ptcEsc(u)}" target="_blank" rel="noopener noreferrer">🔗 ${ptcEsc(ptcHost(u))}</a>` : "";
+}
+
+const ptcInt = (v) => (Number.isInteger(v) ? v : 0);
+const ptcDate = (v) => (typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : "");
+
+// Defence in depth: whatever the server returns is rebuilt field by field before anything is rendered.
+function ptcCleanData(raw) {
+  const arr = (v) => (Array.isArray(v) ? v : []);
+  const str = (v) => (typeof v === "string" ? v : "");
+  const tags = arr(raw && raw.tags)
+    .filter((t) => t && typeof t.id === "string")
+    .map((t) => ({ id: t.id, name: str(t.name) || "?", color: ptcSafeColor(t.color) }));
+  const entries = [];
+  for (const e of arr(raw && raw.entries)) {
+    if (!e || typeof e.id !== "string" || typeof e.amount !== "number" || !Number.isFinite(e.amount)) continue;
+    const date = ptcDate(e.date);
+    if (!date) continue;
+    entries.push({
+      id: e.id, date, name: str(e.name), tag: str(e.tag), amount: e.amount,
+      link: ptcNormUrl(e.link) || "", note: str(e.note),
+      group: typeof e.group === "string" ? e.group : null, idx: ptcInt(e.idx) || 1, total: ptcInt(e.total) || 1,
+    });
+  }
+  const notes = arr(raw && raw.notes)
+    .filter((n) => n && typeof n.id === "string")
+    .map((n) => ({ id: n.id, text: str(n.text), done: n.done === true }));
+  return { tags, entries, notes };
+}
+
+// Readable text for a failed websocket call.
+function ptcErrMsg(e) {
+  if (e && typeof e.message === "string" && e.message) return e.message;
+  if (typeof e === "string" && e) return e;
+  return "Could not reach Home Assistant. Check your connection and try again.";
+}
 
 // 'YYYY-MM-DD' + n months; clamps to the last day of the month (31 -> 30/28).
 function ptcAddMonths(dateStr, n) {
@@ -108,7 +139,12 @@ class PaymentTrackerCard extends HTMLElement {
     this._form = null;
     this._del = null; // entry id waiting for delete confirmation
     this._search = "";
-    this._data = { tags: PTC_DEFAULT_TAGS.map((t) => ({ ...t })), entries: [], notes: [] };
+    this._data = { tags: [], entries: [], notes: [] };
+    this._loaded = false; // true only after the shared data was read successfully; nothing can be changed before
+    this._loading = false;
+    this._loadError = null;
+    this._error = null; // message of the last failed change
+    this._busy = false;
     this._config = {};
     this.shadowRoot.addEventListener("click", (e) => this._onClick(e));
     this.shadowRoot.addEventListener("change", (e) => this._onChange(e));
@@ -131,55 +167,80 @@ class PaymentTrackerCard extends HTMLElement {
   static getStubConfig() { return {}; }
 
   // ---------- Storage ----------
-  // Shared storage (all HA users) via the payment_tracker custom integration.
-  // Falls back to per-user storage if the integration is not installed.
+  // All data lives on the server (payment_tracker integration, shared by every HA user).
+  // The card never sends its whole copy back: every change is one request for one record,
+  // and the server pushes every change to all open cards.
   connectedCallback() {
-    this._onVis = () => { if (document.visibilityState === "visible") this._refresh(); };
+    this._onVis = () => {
+      if (document.visibilityState === "visible") { this._refresh(); this._subscribe(); }
+    };
     document.addEventListener("visibilitychange", this._onVis);
+    if (this._loaded) this._subscribe();
   }
   disconnectedCallback() {
     if (this._onVis) document.removeEventListener("visibilitychange", this._onVis);
+    this._unsubscribe();
   }
 
   _valid(v) { return !!v && Array.isArray(v.entries) && Array.isArray(v.tags); }
 
-  _merge(base, legacy) {
-    const out = this._valid(base)
-      ? { tags: base.tags.map((t) => ({ ...t })), entries: [...base.entries], notes: Array.isArray(base.notes) ? [...base.notes] : [] }
-      : { tags: [], entries: [], notes: [] };
-    const tagIds = new Set(out.tags.map((t) => t.id));
-    for (const t of legacy.tags) if (!tagIds.has(t.id)) out.tags.push(t);
-    const ids = new Set(out.entries.map((e) => e.id));
-    for (const e of legacy.entries) if (!ids.has(e.id)) out.entries.push(e);
-    return out;
+  // Take data from the server. Does not redraw while a form, the tag editor or the notes list is open,
+  // so nothing the person is typing is lost; the next action redraws with the newest data.
+  _setData(raw) {
+    if (!this._valid(raw)) return;
+    const clean = ptcCleanData(raw);
+    if (this._loaded && JSON.stringify(clean) === JSON.stringify(this._data)) return;
+    this._data = clean;
+    this._loaded = true;
+    if (!this._form && this._modal !== "tags" && this._modal !== "notes") this._render();
   }
 
-  _applyData(value) {
-    if (!Array.isArray(value.notes)) value.notes = [];
-    for (const t of value.tags) {
-      const r = PTC_RENAME[t.id];
-      if (r && t.name === r[0]) t.name = r[1];
-    }
-    this._data = value;
+  async _subscribe() {
+    if (this._unsub || this._subscribing || !this._hass || !this.isConnected) return;
+    this._subscribing = true;
+    try {
+      const unsub = await this._hass.connection.subscribeMessage(
+        (ev) => this._setData(ev && ev.data), { type: "payment_tracker/subscribe" });
+      if (this.isConnected) this._unsub = unsub; else unsub();
+    } catch (e) { /* live updates are optional: the card also refreshes whenever the tab becomes visible */ }
+    this._subscribing = false;
+  }
+  _unsubscribe() {
+    if (this._unsub) { try { this._unsub(); } catch (e) { /* ignore */ } this._unsub = null; }
   }
 
   async _load() {
-    const key = this._config.storage_key;
-    let shared = null;
-    this._shared = true;
+    if (this._loading) return;
+    this._loading = true;
+    this._loadError = null;
+    this._render();
     try {
       const r = await this._hass.callWS({ type: "payment_tracker/get" });
-      shared = r && r.data ? r.data : null;
+      if (!r || !this._valid(r.data)) throw new Error("Unexpected answer from the Payment Tracker integration.");
+      if (r.currency) this._intCurrency = r.currency;
+      this._data = ptcCleanData(r.data);
+      this._loaded = true;
     } catch (e) {
-      if (e && e.code === "unknown_command") this._shared = false;
+      this._loaded = false;
+      this._loadError = e && e.code === "unknown_command"
+        ? "The Payment Tracker integration is not installed or not set up. Add it under Settings → Devices & services."
+        : ptcErrMsg(e);
     }
+    this._loading = false;
+    if (this._loaded) {
+      await this._migrateLegacy();
+      this._subscribe();
+    }
+    this._render();
+  }
 
+  // Older versions kept the data per user. Copy it into the shared store once; the server only adds
+  // records it does not have yet, so this can never overwrite or remove anything.
+  async _migrateLegacy() {
+    const key = this._config.storage_key;
     try {
-      const info = await this._hass.callWS({ type: "payment_tracker/info" });
-      if (info && info.currency) this._intCurrency = info.currency;
-    } catch (e) { /* integration not reachable: use defaults */ }
-
-    // Per-user data (older versions of this card stored everything here).
+      if (localStorage.getItem(key + "_merged") === "1") return;
+    } catch (e) { /* ignore */ }
     let legacy = null;
     try {
       const r = await this._hass.callWS({ type: "frontend/get_user_data", key });
@@ -188,46 +249,50 @@ class PaymentTrackerCard extends HTMLElement {
     if (!legacy) {
       try { legacy = JSON.parse(localStorage.getItem(key) || "null"); } catch (e) { legacy = null; }
     }
-
-    let value = this._valid(shared) ? shared : null;
-    if (this._shared) {
-      // One-time migration of this user's own data into the shared store (merged by id).
-      if (this._valid(legacy) && legacy.entries.length && localStorage.getItem(key + "_merged") !== "1") {
-        value = this._merge(value, legacy);
-        try {
-          await this._hass.callWS({ type: "payment_tracker/set", data: value });
-          localStorage.setItem(key + "_merged", "1");
-          // Marker so this user's other devices don't merge old data again.
-          await this._hass.callWS({ type: "frontend/set_user_data", key, value: { migrated: true } });
-        } catch (e) { /* ignore */ }
-      }
-    } else if (this._valid(legacy)) {
-      value = legacy;
-    }
-    if (value) this._applyData(value);
-    this._render();
+    if (!this._valid(legacy) || !legacy.entries.length) return;
+    try {
+      const r = await this._hass.callWS({ type: "payment_tracker/import", data: legacy });
+      if (r && r.data) this._data = ptcCleanData(r.data);
+      try { localStorage.setItem(key + "_merged", "1"); } catch (e) { /* ignore */ }
+      // Marker so this user's other devices don't import the old data again.
+      await this._hass.callWS({ type: "frontend/set_user_data", key, value: { migrated: true } });
+    } catch (e) { /* tried again on the next load */ }
   }
 
   async _refresh() {
-    if (!this._hass || !this._shared || this._form || this._modal) return;
+    if (!this._hass || !this._loaded) return;
     try {
       const r = await this._hass.callWS({ type: "payment_tracker/get" });
-      if (r && this._valid(r.data) && JSON.stringify(r.data) !== JSON.stringify(this._data)) {
-        this._applyData(r.data);
-        this._render();
-      }
-    } catch (e) { /* ignore */ }
+      if (r) this._setData(r.data);
+    } catch (e) { /* ignore: the old data stays on screen */ }
   }
 
-  async _save() {
-    const key = this._config.storage_key;
-    try { localStorage.setItem(key + "_mirror", JSON.stringify(this._data)); } catch (e) { /* ignore */ }
-    if (this._shared) {
-      try { await this._hass.callWS({ type: "payment_tracker/set", data: this._data }); } catch (e) { /* ignore */ }
-    } else {
-      try { localStorage.setItem(key, JSON.stringify(this._data)); } catch (e) { /* ignore */ }
-      try { await this._hass.callWS({ type: "frontend/set_user_data", key, value: this._data }); } catch (e) { /* ignore */ }
+  // Send one change to the server. Returns the answer, or null when it failed (the error is shown and
+  // nothing changes on screen). Nothing is sent before the data was loaded successfully.
+  async _mutate(payload) {
+    if (!this._loaded) { this._fail("The payments have not been loaded yet. Reload the page and try again."); return null; }
+    if (this._busy) return null;
+    this._busy = true;
+    try {
+      const r = (await this._hass.callWS(payload)) || {};
+      this._error = null;
+      if (this._valid(r.data)) this._data = ptcCleanData(r.data);
+      return r;
+    } catch (e) {
+      this._fail(ptcErrMsg(e));
+      return null;
+    } finally {
+      this._busy = false;
     }
+  }
+
+  // Show an error where the person is looking: inside the open panel, and in the banner on the card.
+  _fail(msg) {
+    this._error = msg;
+    const x = this._q("[data-err]");
+    if (x) x.textContent = msg;
+    const b = this._q("[data-banner]");
+    if (b) { b.textContent = msg; b.hidden = false; }
   }
 
   // ---------- Helpers ----------
@@ -256,6 +321,15 @@ class PaymentTrackerCard extends HTMLElement {
 
   // ---------- Render ----------
   _render() {
+    if (!this._loaded) {
+      this.shadowRoot.innerHTML = `
+        <style>${this._css()}</style>
+        <ha-card><div class="state">${this._loading || !this._loadError
+          ? "Loading payments…"
+          : `<div class="banner">${ptcEsc(this._loadError)}</div><button class="primary" data-a="retry">Try again</button>`}
+        </div></ha-card>`;
+      return;
+    }
     const loc = this._locale();
     const y = this._view.getFullYear(), m = this._view.getMonth();
     const offset = (new Date(y, m, 1).getDay() + 6) % 7; // Monday first
@@ -282,7 +356,7 @@ class PaymentTrackerCard extends HTMLElement {
         style = `style="--bg:${bd.bg};--fg:${bd.fg};--sh:${bd.sh}"`;
         cls = " has";
       }
-      cells += `<div class="cell day${ds === todayStr ? " today" : ""}${cls}" ${style} data-a="day" data-d="${ds}">
+      cells += `<div class="cell day${ds === todayStr ? " today" : ""}${cls}" ${style} data-a="day" data-d="${ptcEsc(ds)}">
         ${list.length > 1 ? `<span class="cnt">×${list.length}</span>` : ""}
         <span class="n">${d}</span>
         ${list.length ? `<span class="tot">${ptcEsc(this._money(total))}</span>` : ""}
@@ -298,6 +372,7 @@ class PaymentTrackerCard extends HTMLElement {
     this.shadowRoot.innerHTML = `
       <style>${this._css()}</style>
       <ha-card>
+        <div class="banner" data-banner data-a="dismiss-error" role="alert"${this._error ? "" : " hidden"}>${ptcEsc(this._error || "")}</div>
         <div class="head">
           <button class="ib" data-a="prev" aria-label="Previous month">‹</button>
           <div class="title"><div class="mt">${ptcEsc(monthTitle)}</div>
@@ -313,6 +388,10 @@ class PaymentTrackerCard extends HTMLElement {
         ${this._timelineHtml()}
         ${this._modal ? this._modalHtml() : ""}
       </ha-card>`;
+    if (this._error) {
+      const x = this._q("[data-err]");
+      if (x) x.textContent = this._error;
+    }
   }
 
   // Timeline for the displayed month, filtered by the search text.
@@ -346,10 +425,10 @@ class PaymentTrackerCard extends HTMLElement {
       const items = g.items.map((e) => {
         const t = this._tag(e.tag);
         const col = ptcSafeColor(t.color);
-        const inst = e.group ? `<span class="inst">${e.idx}/${e.total}</span>` : "";
+        const inst = e.group ? `<span class="inst">${ptcInt(e.idx)}/${ptcInt(e.total)}</span>` : "";
         const note = e.note ? `<div class="note">${ptcEsc(e.note)}</div>` : "";
-        const link = e.link ? `<a class="lnk" href="${ptcEsc(e.link)}" target="_blank" rel="noopener noreferrer">🔗 ${ptcEsc(ptcHost(e.link))}</a>` : "";
-        return `<div class="titem" style="border-left-color:${col}" data-a="day" data-d="${g.date}">
+        const link = ptcLinkHtml(e.link);
+        return `<div class="titem" style="border-left-color:${col}" data-a="day" data-d="${ptcEsc(g.date)}">
           <div class="top"><span class="nm">${ptcEsc(e.name)}</span><span class="am">${ptcEsc(this._money(e.amount))}</span></div>
           <div class="meta"><span class="chip" style="background:${col};color:${ptcTextOn(col)}">${ptcEsc(t.name)}</span>${inst}</div>
           ${note}${link}
@@ -409,15 +488,16 @@ class PaymentTrackerCard extends HTMLElement {
     const rows = list.map((e) => {
       const t = this._tag(e.tag);
       const col = ptcSafeColor(t.color);
-      const inst = e.group ? `<span class="inst">installment ${e.idx}/${e.total}</span>` : "";
-      const link = e.link ? `<a class="lnk" href="${ptcEsc(e.link)}" target="_blank" rel="noopener noreferrer">🔗 ${ptcEsc(ptcHost(e.link))}</a>` : "";
+      const inst = e.group ? `<span class="inst">installment ${ptcInt(e.idx)}/${ptcInt(e.total)}</span>` : "";
+      const link = ptcLinkHtml(e.link);
+      const eid = ptcEsc(e.id);
       const note = e.note ? `<div class="note">${ptcEsc(e.note)}</div>` : "";
       const acts = this._del === e.id
         ? `<div class="delq">${e.group
-            ? `<button class="sm" data-a="del-one" data-id="${e.id}">Only this</button>${e.idx < e.total ? `<button class="sm danger" data-a="del-next" data-id="${e.id}">This &amp; following</button>` : ""}<button class="sm danger" data-a="del-all" data-id="${e.id}">All</button>`
-            : `<button class="sm danger" data-a="del-one" data-id="${e.id}">Delete</button>`}
+            ? `<button class="sm" data-a="del-one" data-id="${eid}">Only this</button>${e.idx < e.total ? `<button class="sm danger" data-a="del-next" data-id="${eid}">This &amp; following</button>` : ""}<button class="sm danger" data-a="del-all" data-id="${eid}">All</button>`
+            : `<button class="sm danger" data-a="del-one" data-id="${eid}">Delete</button>`}
             <button class="sm" data-a="del-cancel">Cancel</button></div>`
-        : `<div class="acts"><button class="ib sm" data-a="edit" data-id="${e.id}" title="Edit">✎</button><button class="ib sm" data-a="del" data-id="${e.id}" title="Delete">🗑</button></div>`;
+        : `<div class="acts"><button class="ib sm" data-a="edit" data-id="${eid}" title="Edit">✎</button><button class="ib sm" data-a="del" data-id="${eid}" title="Delete">🗑</button></div>`;
       return `<div class="item" style="border-left-color:${col}">
         <div class="top">
           <span class="chip" style="background:${col};color:${ptcTextOn(col)}">${ptcEsc(t.name)}</span>
@@ -435,6 +515,7 @@ class PaymentTrackerCard extends HTMLElement {
       <div class="mh"><div class="mtitle">${ptcEsc(title)}</div><button class="ib" data-a="close">✕</button></div>
       <div class="list">${rows || `<div class="empty-msg">No payments on this day.</div>`}</div>
       ${list.length ? `<div class="sum">Total <b>${ptcEsc(this._money(total))}</b></div>` : ""}
+      <div class="err" data-err></div>
       <button class="primary" data-a="add">+ Add</button>`;
   }
 
@@ -500,6 +581,7 @@ class PaymentTrackerCard extends HTMLElement {
         <button class="sm primary" data-a="note-add">Add</button>
       </div>
       <div class="list">${rows || `<div class="empty-msg">Nothing to add right now.</div>`}</div>
+      <div class="err" data-err></div>
       ${doneCount ? `<button class="sm" data-a="note-clear">Clear ${doneCount} done</button>` : ""}
       <button class="primary" data-a="notes-close">Done</button>`;
   }
@@ -560,29 +642,28 @@ class PaymentTrackerCard extends HTMLElement {
     }
   }
 
-  _addNote() {
+  async _addNote() {
     const inp = this._q("[data-f=note-new]");
     const text = inp ? inp.value.trim() : "";
     if (!text) return;
-    this._data.notes = this._data.notes || [];
-    this._data.notes.push({ id: ptcUid(), text, done: false });
-    this._save();
+    if (!(await this._mutate({ type: "payment_tracker/notes/add", text }))) return;
     this._render();
     const again = this._q("[data-f=note-new]");
     if (again) again.focus();
   }
 
-  _onChange(e) {
+  async _onChange(e) {
     const t = e.target;
     if (!t || !t.dataset) return;
     const f = t.dataset.f;
     if (f === "tag-color" || f === "tag-name") {
       const tag = this._data.tags.find((x) => x.id === t.dataset.id);
       if (!tag) return;
-      if (f === "tag-color") tag.color = ptcSafeColor(t.value);
-      else if (t.value.trim()) tag.name = t.value.trim();
-      this._save();
-      this._render();
+      const change = f === "tag-color" ? { color: ptcSafeColor(t.value) } : { name: t.value.trim() };
+      if (f === "tag-name" && !change.name) { this._render(); return; } // empty name: put the old one back
+      const ok = await this._mutate({ type: "payment_tracker/tags/update", tag_id: tag.id, ...change });
+      this._render(); // on failure this puts the stored value back into the field; the error is shown again
+      if (!ok && this._error) this._fail(this._error);
     }
   }
 
@@ -591,6 +672,11 @@ class PaymentTrackerCard extends HTMLElement {
     const el = e.target.closest("[data-a]");
     if (!el) return;
     const a = el.dataset.a;
+    this._error = null;
+    if (["save", "del-one", "del-next", "del-all", "note-add", "note-toggle", "note-del", "note-clear", "tag-add", "tag-del"].includes(a)) {
+      this._act(a, el);
+      return;
+    }
     if (a === "backdrop") {
       if (e.target !== el) return; // only close when clicking the dimmed background
       return this._closeAll();
@@ -616,64 +702,67 @@ class PaymentTrackerCard extends HTMLElement {
       case "cancel-form": this._form = null; break;
       case "pick-tag": this._capture(); this._form.tag = el.dataset.id; break;
       case "toggle-inst": this._capture(); this._form.inst = !this._form.inst; break;
-      case "save": if (!this._saveForm()) return; break;
       case "del": this._del = el.dataset.id; break;
       case "del-cancel": this._del = null; break;
-      case "del-one":
-        this._data.entries = this._data.entries.filter((x) => x.id !== el.dataset.id);
-        this._del = null; this._save(); break;
-      case "del-next": {
-        const en = this._data.entries.find((x) => x.id === el.dataset.id);
-        if (en && en.group) this._data.entries = this._data.entries.filter((x) => !(x.group === en.group && x.idx >= en.idx));
-        this._del = null; this._save(); break;
-      }
-      case "del-all": {
-        const en = this._data.entries.find((x) => x.id === el.dataset.id);
-        if (en && en.group) this._data.entries = this._data.entries.filter((x) => x.group !== en.group);
-        this._del = null; this._save(); break;
-      }
       case "notes": this._modal = "notes"; break;
       case "notes-close": this._modal = null; break;
-      case "note-add": this._addNote(); return;
-      case "note-toggle": {
-        const n = (this._data.notes || []).find((x) => x.id === el.dataset.id);
-        if (n) { n.done = !n.done; this._save(); }
-        break;
-      }
-      case "note-del":
-        this._data.notes = (this._data.notes || []).filter((x) => x.id !== el.dataset.id);
-        this._save(); break;
-      case "note-clear":
-        this._data.notes = (this._data.notes || []).filter((x) => !x.done);
-        this._save(); break;
       case "tags": this._capture(); this._modal = "tags"; break;
       case "tags-close":
         if (this._form && !this._data.tags.some((t) => t.id === this._form.tag)) this._form.tag = this._data.tags[0] ? this._data.tags[0].id : "";
         this._modal = this._day ? "day" : null; break;
+      case "retry": this._load(); return;
+      case "dismiss-error": break;
+      default: return;
+    }
+    this._render();
+  }
+
+  // Everything that changes data: one request for one record, and the screen only changes once the server accepted it.
+  async _act(a, el) {
+    const id = el.dataset.id;
+    switch (a) {
+      case "save":
+        if (await this._saveForm()) this._render();
+        return;
+      case "del-one":
+      case "del-next":
+      case "del-all": {
+        const scope = a === "del-one" ? "one" : a === "del-next" ? "following" : "all";
+        if (await this._mutate({ type: "payment_tracker/entries/delete", entry_id: id, scope })) { this._del = null; this._render(); }
+        return;
+      }
+      case "note-add": await this._addNote(); return;
+      case "note-toggle": {
+        const n = this._data.notes.find((x) => x.id === id);
+        if (n && (await this._mutate({ type: "payment_tracker/notes/update", note_id: id, done: !n.done }))) this._render();
+        return;
+      }
+      case "note-del":
+        if (await this._mutate({ type: "payment_tracker/notes/delete", note_id: id })) this._render();
+        return;
+      case "note-clear":
+        if (await this._mutate({ type: "payment_tracker/notes/clear_done" })) this._render();
+        return;
       case "tag-add": {
         const n = this._q("[data-f=new-name]"), c = this._q("[data-f=new-color]");
         const name = n.value.trim();
         if (!name) { this._err("Tag name is required."); return; }
         if (this._data.tags.some((t) => t.name.toLowerCase() === name.toLowerCase())) { this._err("This tag already exists."); return; }
-        this._data.tags.push({ id: ptcUid(), name, color: ptcSafeColor(c.value) });
-        this._save(); break;
+        if (await this._mutate({ type: "payment_tracker/tags/add", name, color: ptcSafeColor(c.value) })) this._render();
+        return;
       }
-      case "tag-del": {
-        const id = el.dataset.id;
+      case "tag-del":
         if (this._data.entries.some((x) => x.tag === id)) { this._err("This tag is used by payments and can't be deleted."); return; }
-        this._data.tags = this._data.tags.filter((t) => t.id !== id);
-        this._save(); break;
-      }
-      default: return;
+        if (await this._mutate({ type: "payment_tracker/tags/delete", tag_id: id })) this._render();
+        return;
     }
-    this._render();
   }
 
   _closeAll() { this._modal = null; this._day = null; this._form = null; this._del = null; this._render(); }
 
   _err(msg) { const x = this._q("[data-err]"); if (x) x.textContent = msg; }
 
-  _saveForm() {
+  async _saveForm() {
     this._capture();
     const f = this._form;
     const name = f.name.trim();
@@ -688,41 +777,32 @@ class PaymentTrackerCard extends HTMLElement {
 
     if (f.id) {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(f.date || "")) { this._err("Pick a valid date."); return false; }
-      const cur = this._data.entries.find((x) => x.id === f.id);
-      if (!cur) return false;
-      const targets = f.group && f.applyNext
-        ? this._data.entries.filter((x) => x.group === f.group && x.idx >= cur.idx)
-        : [cur];
-      const baseIdx = cur.idx;
-      const dateChanged = f.date !== cur.date;
-      for (const x of targets) {
-        x.name = name; x.amount = amt; x.tag = f.tag; x.link = link; x.note = note;
-        if (dateChanged) x.date = x === cur ? f.date : ptcAddMonths(f.date, x.idx - baseIdx);
-      }
+      const dateChanged = f.date !== (this._data.entries.find((x) => x.id === f.id) || {}).date;
+      const r = await this._mutate({
+        type: "payment_tracker/entries/update", entry_id: f.id, date: f.date, name, tag: f.tag,
+        amount: amt, link, note, following: !!(f.group && f.applyNext),
+      });
+      if (!r) return false;
       if (dateChanged) {
         const [y, m] = f.date.split("-").map(Number);
         this._day = f.date;
         this._view = new Date(y, m - 1, 1);
       }
       this._form = null;
-      this._save();
       return true;
     }
 
-    let n = 1, group = null;
+    let n = 1;
     if (f.inst) {
       n = parseInt(f.count, 10);
       if (!(n >= 2 && n <= 60)) { this._err("Installments must be between 2 and 60."); return false; }
-      group = ptcUid();
     }
-    for (let i = 0; i < n; i++) {
-      this._data.entries.push({
-        id: ptcUid(), date: ptcAddMonths(this._day, i), name, tag: f.tag,
-        amount: amt, link, note, group, idx: i + 1, total: n,
-      });
-    }
+    const r = await this._mutate({
+      type: "payment_tracker/entries/add", date: this._day, name, tag: f.tag,
+      amount: amt, link, note, installments: n,
+    });
+    if (!r) return false;
     this._form = null;
-    this._save();
     return true;
   }
 
@@ -815,6 +895,9 @@ class PaymentTrackerCard extends HTMLElement {
       .hint { font-size: 0.8em; color: var(--secondary-text-color); }
       .actions { display: flex; gap: 8px; justify-content: flex-end; }
       .err { color: var(--error-color, #db4437); font-size: 0.85em; min-height: 1em; }
+      .banner { background: var(--error-color, #db4437); color: #fff; border-radius: 8px; padding: 8px 12px; margin-bottom: 8px; font-size: 0.9em; cursor: pointer; }
+      .banner[hidden] { display: none; }
+      .state { display: flex; flex-direction: column; align-items: stretch; gap: 10px; padding: 24px 8px; text-align: center; color: var(--secondary-text-color); }
       .trow { display: flex; gap: 8px; align-items: center; }
       .trow input[type=color] { width: 40px; height: 34px; padding: 0; border: none; background: none; flex: none; }
       @media (max-width: 480px) { .cell { min-height: 54px; } .tot { font-size: 0.6em; } .n { font-size: 1em; } }

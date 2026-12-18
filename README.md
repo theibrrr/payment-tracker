@@ -90,7 +90,7 @@ The **currency** is not set in the card: you choose it when you add the integrat
 
 ## Reminders
 
-The integration publishes two sensors, updated whenever a payment changes and at midnight:
+The integration provides two sensor entities (they have a unique ID, so you can rename them, give them an area or disable them in the UI). They update whenever a payment changes and at midnight:
 
 | Sensor | State | Useful attributes |
 | --- | --- | --- |
@@ -102,7 +102,9 @@ A ready-made evening-before notification is in [`examples/notification_automatio
 ## Data and backup
 
 - Payments, tags and notes are stored in `config/.storage/payment_tracker`. Include your `config` folder in your normal backups.
-- Data is shared by all users. If two people save at the same moment the last save wins; the card refreshes whenever you return to the app.
+- Data is shared by all users. The card never overwrites the stored data: every change (add, edit or delete of a payment, tag or note) is sent to Home Assistant as one request for that one record, so several phones and tablets can be used at the same time. Open cards are updated live.
+- If a change cannot be saved (for example the connection dropped), the card shows an error and keeps your input. If the data cannot be loaded, the card shows an error with a *Try again* button and does not allow changes.
+- Everything is validated before it is stored (dates, numeric amounts, `http`/`https` links, colours). A stored record that fails validation is not shown and not used, but it is kept in the storage file under `invalid` and logged as a warning, so nothing is silently lost.
 - Removing the integration does **not** delete that file.
 
 ## Changing the currency
@@ -123,7 +125,10 @@ If you used earlier manual copies (`www/payment-tracker-card.js`, a `payment_tra
 
 ```
 custom_components/payment_tracker/
-├── __init__.py          storage, websocket API, sensors, card registration
+├── __init__.py          setup, card registration
+├── store.py             validated storage, one operation per record
+├── api.py               websocket API (add/update/delete for payments, tags, notes)
+├── sensor.py            the two reminder sensor entities
 ├── config_flow.py       UI setup and options
 ├── brand/               icon.png, logo.png
 └── www/payment-tracker-card.js   the dashboard card (plain JS, no build step)
